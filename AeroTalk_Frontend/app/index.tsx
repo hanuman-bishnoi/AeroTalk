@@ -39,16 +39,20 @@ interface FlightInfo {
 interface PresentData {
   fuel: number;
   oil: number;
+  hydraulic_psi?: number;
+  oxygen_psi?: number;
+  apu_qt?: number;
+  idg_qt?: number;
   water: number;
   waste: number;
 }
 
 interface ServiceReport {
-  fuel?: { quantity: number; remark: string };
-  engine_oil?: { level: string; liters_needed: number; remark: string };
-  hydraulic?: { pressure: number; remark: string };
-  oxygen?: { quantity: number; remark: string };
-  apu_idg_oil?: { apu_liters: number; remark: string };
+  fuel?: { quantity_kg?: number; quantity?: number; remark: string };
+  engine_oil?: { level: string; qt_needed?: number; liters_needed?: number; remark: string };
+  hydraulic?: { quantity_qt?: number; pressure?: number; remark: string };
+  oxygen?: { pressure_psi?: number; quantity?: number; remark: string };
+  apu_idg_oil?: { apu_qt?: number; idg_qt?: number; apu_liters?: number; remark: string };
   water_waste?: { water_needed: number; waste_percent: string; remark: string };
 }
 
@@ -83,11 +87,11 @@ interface MaintenanceLog {
   digital_signature: string;
   oil_topped_up: boolean;
   service_details?: {
-    fuel?: { quantity: number; remark: string };
-    engine_oil?: { level: string; liters_needed: number; remark: string };
-    hydraulic?: { pressure: number; remark: string };
-    oxygen?: { quantity: number; remark: string };
-    apu_idg_oil?: { apu_liters: number; remark: string };
+    fuel?: { quantity_kg?: number; quantity?: number; remark: string };
+    engine_oil?: { level: string; qt_needed?: number; liters_needed?: number; remark: string };
+    hydraulic?: { quantity_qt?: number; pressure?: number; remark: string };
+    oxygen?: { pressure_psi?: number; quantity?: number; remark: string };
+    apu_idg_oil?: { apu_qt?: number; idg_qt?: number; apu_liters?: number; remark: string };
     water_waste?: { water_needed: number; waste_percent: string; remark: string };
   };
   // Approval fields
@@ -273,7 +277,7 @@ export default function AeroTalkEnterprise() {
   const [regAge, setRegAge] = useState('');
   const [regSfc, setRegSfc] = useState('');
 
-  const API_BASE = 'http://192.168.1.6:8000';
+  const API_BASE = 'http://10.135.164.188:8000';
 
   // ==========================================
   // INITIALIZATION
@@ -669,16 +673,17 @@ export default function AeroTalkEnterprise() {
     if (!session) return;
     
     try {
-      await fetch(`${API_BASE}/alerts/${alertId}/read`, {
+      const response = await fetch(`${API_BASE}/alerts/${encodeURIComponent(alertId)}/read`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${session.token}` }
       });
-      
-      // Update local state
-      setAlerts(prev => prev.map(a => 
-        a._id === alertId ? { ...a, read: true } : a
-      ));
-      setUnreadCount(prev => Math.max(0, prev - 1));
+
+      if (!response.ok) {
+        throw new Error('Mark read failed');
+      }
+
+      // Refresh from backend to keep unread counts and list consistent.
+      await loadAlerts(false);
     } catch (error) {
       console.error('Failed to mark alert read');
     }
@@ -688,13 +693,16 @@ export default function AeroTalkEnterprise() {
     if (!session) return;
     
     try {
-      await fetch(`${API_BASE}/alerts/read-all`, {
+      const response = await fetch(`${API_BASE}/alerts/read-all`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${session.token}` }
       });
-      
-      setAlerts(prev => prev.map(a => ({ ...a, read: true })));
-      setUnreadCount(0);
+
+      if (!response.ok) {
+        throw new Error('Mark all read failed');
+      }
+
+      await loadAlerts(false);
     } catch (error) {
       console.error('Failed to mark all alerts read');
     }
@@ -1520,10 +1528,10 @@ export default function AeroTalkEnterprise() {
                           </Text>
                           <View style={styles.timelineConsumables}>
                             <Text style={styles.timelineConsumable}>
-                              ⛽ {entry.consumables_summary?.fuel || 0}L
+                              ⛽ {entry.consumables_summary?.fuel || 0} KG
                             </Text>
                             <Text style={styles.timelineConsumable}>
-                              🛢️ {entry.consumables_summary?.oil || 0}L
+                              🛢️ {entry.consumables_summary?.oil || 0} QT
                             </Text>
                             {entry.oil_topped_up && (
                               <Text style={styles.oilBadge}>✅ Oil OK</Text>
@@ -1665,10 +1673,10 @@ export default function AeroTalkEnterprise() {
                     <Text style={styles.sectionTitle}>SERVICE CHECKLIST</Text>
                     
                     <ServiceCard
-                      title="Fuel Load"
+                      title="Fuel"
                       present={presentData.fuel}
-                      required={report.fuel?.quantity}
-                      action={report.fuel?.quantity && report.fuel.quantity > presentData.fuel ? `REFILL ${Math.round(report.fuel.quantity - presentData.fuel)} KG` : "OK"}
+                      required={report.fuel?.quantity_kg ?? report.fuel?.quantity}
+                      action={(report.fuel?.quantity_kg ?? report.fuel?.quantity) && (report.fuel?.quantity_kg ?? report.fuel?.quantity)! > presentData.fuel ? `REFILL ${Math.round((report.fuel?.quantity_kg ?? report.fuel?.quantity ?? 0) - presentData.fuel)} KG` : "OK"}
                       color="#27ae60"
                       unit="KG"
                     />
@@ -1677,45 +1685,36 @@ export default function AeroTalkEnterprise() {
                       title="Engine Oil"
                       present={`${presentData.oil}%`}
                       required="95%"
-                      action={report.engine_oil?.remark === "TOP-UP" ? `ADD ${report.engine_oil?.liters_needed}L` : "STABLE"}
+                      action={report.engine_oil?.remark === "TOP-UP" ? `ADD ${report.engine_oil?.qt_needed ?? report.engine_oil?.liters_needed ?? 0} QT` : "STABLE"}
                       color="#f39c12"
                       unit=""
                     />
                     
                     <ServiceCard
-                      title="Hydraulic"
-                      present="2800"
-                      required={report.hydraulic?.pressure}
-                      action={report.hydraulic?.remark || "STABLE"}
-                      color="#3498db"
+                      title="Oxygen"
+                      present={presentData.oxygen_psi ?? "--"}
+                      required={report.oxygen?.pressure_psi ?? report.oxygen?.quantity}
+                      action={report.oxygen?.remark || "GOOD"}
+                      color="#9b59b6"
                       unit="PSI"
                     />
                     
                     <ServiceCard
-                      title="Oxygen"
-                      present="42"
-                      required={report.oxygen?.quantity}
-                      action={report.oxygen?.remark || "GOOD"}
-                      color="#9b59b6"
-                      unit="L"
-                    />
-                    
-                    <ServiceCard
-                      title="APU/IDG Oil"
-                      present="--"
-                      required={report.apu_idg_oil?.apu_liters}
+                      title="APU Oil Level"
+                      present={presentData.apu_qt ?? "--"}
+                      required={report.apu_idg_oil?.apu_qt ?? report.apu_idg_oil?.apu_liters}
                       action={report.apu_idg_oil?.remark || "OK"}
                       color="#e67e22"
-                      unit="L"
+                      unit="QT"
                     />
-                    
+
                     <ServiceCard
-                      title="Water/Waste"
-                      present={report.water_waste?.waste_percent || "--"}
-                      required={report.water_waste?.water_needed}
-                      action={report.water_waste?.remark || "READY"}
-                      color="#16a085"
-                      unit="L"
+                      title="IDG Oil Level"
+                      present={presentData.idg_qt ?? "--"}
+                      required={report.apu_idg_oil?.idg_qt}
+                      action={report.apu_idg_oil?.remark || "OK"}
+                      color="#8e44ad"
+                      unit="QT"
                     />
                     
                     {/* Sign Off Section */}
@@ -2057,30 +2056,44 @@ export default function AeroTalkEnterprise() {
                     <View style={styles.consumableItem}>
                       <Text style={styles.consumableIcon}>⛽</Text>
                       <Text style={styles.consumableValue}>
-                        {((analyticsData.consumables_7d?.fuel || 0) / 1000).toFixed(1)}K L
+                        {((analyticsData.consumables_7d?.fuel || 0) / 1000).toFixed(1)}K KG
                       </Text>
                       <Text style={styles.consumableLabel}>Fuel</Text>
                     </View>
                     <View style={styles.consumableItem}>
                       <Text style={styles.consumableIcon}>🛢️</Text>
                       <Text style={styles.consumableValue}>
-                        {(analyticsData.consumables_7d?.oil || 0).toFixed(0)} L
+                        {(analyticsData.consumables_7d?.oil || 0).toFixed(0)} QT
                       </Text>
                       <Text style={styles.consumableLabel}>Oil</Text>
                     </View>
                     <View style={styles.consumableItem}>
                       <Text style={styles.consumableIcon}>💧</Text>
                       <Text style={styles.consumableValue}>
-                        {(analyticsData.consumables_7d?.hydraulic || 0).toFixed(0)} L
+                        {(analyticsData.consumables_7d?.hydraulic || 0).toFixed(0)} QT
                       </Text>
-                      <Text style={styles.consumableLabel}>Hydraulic</Text>
+                      <Text style={styles.consumableLabel}>Hydraulic Fluid</Text>
                     </View>
                     <View style={styles.consumableItem}>
                       <Text style={styles.consumableIcon}>🫧</Text>
                       <Text style={styles.consumableValue}>
-                        {(analyticsData.consumables_7d?.oxygen || 0).toFixed(0)} L
+                        {(analyticsData.consumables_7d?.oxygen || 0).toFixed(0)} PSI
                       </Text>
-                      <Text style={styles.consumableLabel}>O₂</Text>
+                      <Text style={styles.consumableLabel}>Oxygen</Text>
+                    </View>
+                    <View style={styles.consumableItem}>
+                      <Text style={styles.consumableIcon}>🛠️</Text>
+                      <Text style={styles.consumableValue}>
+                        {(analyticsData.consumables_7d?.apu_oil || 0).toFixed(0)} QT
+                      </Text>
+                      <Text style={styles.consumableLabel}>APU Oil</Text>
+                    </View>
+                    <View style={styles.consumableItem}>
+                      <Text style={styles.consumableIcon}>⚙️</Text>
+                      <Text style={styles.consumableValue}>
+                        {(analyticsData.consumables_7d?.idg_oil || 0).toFixed(0)} QT
+                      </Text>
+                      <Text style={styles.consumableLabel}>IDG Oil</Text>
                     </View>
                   </View>
                   <Text style={styles.analyticsSubtext}>

@@ -36,11 +36,12 @@ class MaintenanceLogSchema(BaseModel):
 
 class InventorySchema(BaseModel):
     airport_code: str
-    fuel_liters: float
-    engine_oil_liters: float
-    hydraulic_fluid_liters: float
-    oxygen_liters: float
-    water_liters: float
+    fuel_kg: float
+    engine_oil_qt: float
+    hydraulic_fluid_qt: float
+    oxygen_psi: float
+    apu_oil_qt: float
+    idg_oil_qt: float
     last_updated: datetime
 
 class AlertSchema(BaseModel):
@@ -171,10 +172,12 @@ async def get_aircraft_timeline(tail_no: str, limit: int = 50):
         # Calculate consumables summary from service_details structure
         details = log.get("service_details", {})
         entry["consumables_summary"] = {
-            "fuel": details.get("fuel", {}).get("quantity", 0),
-            "oil": details.get("engine_oil", {}).get("liters_needed", 0),
-            "hydraulic": details.get("hydraulic", {}).get("pressure", 0),
-            "oxygen": details.get("oxygen", {}).get("quantity", 0),
+            "fuel": details.get("fuel", {}).get("quantity_kg", details.get("fuel", {}).get("quantity", 0)),
+            "oil": details.get("engine_oil", {}).get("qt_needed", details.get("engine_oil", {}).get("liters_needed", 0)),
+            "hydraulic": details.get("hydraulic", {}).get("quantity_qt", details.get("hydraulic", {}).get("pressure", 0)),
+            "oxygen": details.get("oxygen", {}).get("pressure_psi", details.get("oxygen", {}).get("quantity", 0)),
+            "apu_oil": details.get("apu_idg_oil", {}).get("apu_qt", details.get("apu_idg_oil", {}).get("apu_liters", 0)),
+            "idg_oil": details.get("apu_idg_oil", {}).get("idg_qt", 0),
             "water": details.get("water_waste", {}).get("water_needed", 0)
         }
         
@@ -218,11 +221,12 @@ async def initialize_airport_inventory(airport_code: str):
     """Initialize inventory for a new airport with default values"""
     default_inventory = {
         "airport_code": airport_code.upper(),
-        "fuel_liters": 500000,
-        "engine_oil_liters": 5000,
-        "hydraulic_fluid_liters": 3000,
-        "oxygen_liters": 2000,
-        "water_liters": 10000,
+        "fuel_kg": 500000,
+        "engine_oil_qt": 5283,
+        "hydraulic_fluid_qt": 3170,
+        "oxygen_psi": 200000,
+        "apu_oil_qt": 2113,
+        "idg_oil_qt": 1585,
         "last_updated": datetime.utcnow()
     }
     result = await inventory_collection.insert_one(default_inventory)
@@ -237,15 +241,17 @@ async def deduct_inventory(airport_code: str, consumables: dict):
     
     update_fields = {}
     if "fuel" in consumables:
-        update_fields["fuel_liters"] = inventory["fuel_liters"] - consumables["fuel"]
+        update_fields["fuel_kg"] = inventory.get("fuel_kg", inventory.get("fuel_liters", 0)) - consumables["fuel"]
     if "engine_oil" in consumables:
-        update_fields["engine_oil_liters"] = inventory["engine_oil_liters"] - consumables["engine_oil"]
+        update_fields["engine_oil_qt"] = inventory.get("engine_oil_qt", inventory.get("engine_oil_liters", 0)) - consumables["engine_oil"]
     if "hydraulic" in consumables:
-        update_fields["hydraulic_fluid_liters"] = inventory["hydraulic_fluid_liters"] - consumables["hydraulic"]
+        update_fields["hydraulic_fluid_qt"] = inventory.get("hydraulic_fluid_qt", inventory.get("hydraulic_fluid_liters", 0)) - consumables["hydraulic"]
     if "oxygen" in consumables:
-        update_fields["oxygen_liters"] = inventory["oxygen_liters"] - consumables["oxygen"]
-    if "water" in consumables:
-        update_fields["water_liters"] = inventory["water_liters"] - consumables["water"]
+        update_fields["oxygen_psi"] = inventory.get("oxygen_psi", inventory.get("oxygen_liters", 0)) - consumables["oxygen"]
+    if "apu_oil" in consumables:
+        update_fields["apu_oil_qt"] = inventory.get("apu_oil_qt", 0) - consumables["apu_oil"]
+    if "idg_oil" in consumables:
+        update_fields["idg_oil_qt"] = inventory.get("idg_oil_qt", 0) - consumables["idg_oil"]
     
     update_fields["last_updated"] = datetime.utcnow()
     
@@ -619,10 +625,12 @@ async def get_consumables_trends(airport_code: str, days: int = 30):
         }},
         {"$project": {
             "date": {"$dateToString": {"format": "%Y-%m-%d", "date": "$timestamp"}},
-            "fuel": "$service_details.fuel.quantity",
-            "oil": "$service_details.engine_oil.liters_needed",
-            "hydraulic": "$service_details.hydraulic.pressure",
-            "oxygen": "$service_details.oxygen.quantity",
+            "fuel": {"$ifNull": ["$service_details.fuel.quantity_kg", "$service_details.fuel.quantity"]},
+            "oil": {"$ifNull": ["$service_details.engine_oil.qt_needed", "$service_details.engine_oil.liters_needed"]},
+            "hydraulic": {"$ifNull": ["$service_details.hydraulic.quantity_qt", "$service_details.hydraulic.pressure"]},
+            "oxygen": {"$ifNull": ["$service_details.oxygen.pressure_psi", "$service_details.oxygen.quantity"]},
+            "apu_oil": {"$ifNull": ["$service_details.apu_idg_oil.apu_qt", "$service_details.apu_idg_oil.apu_liters"]},
+            "idg_oil": {"$ifNull": ["$service_details.apu_idg_oil.idg_qt", 0]},
             "water": "$service_details.water_waste.water_needed"
         }},
         {"$group": {
@@ -631,6 +639,8 @@ async def get_consumables_trends(airport_code: str, days: int = 30):
             "total_oil": {"$sum": {"$ifNull": ["$oil", 0]}},
             "total_hydraulic": {"$sum": {"$ifNull": ["$hydraulic", 0]}},
             "total_oxygen": {"$sum": {"$ifNull": ["$oxygen", 0]}},
+            "total_apu_oil": {"$sum": {"$ifNull": ["$apu_oil", 0]}},
+            "total_idg_oil": {"$sum": {"$ifNull": ["$idg_oil", 0]}},
             "total_water": {"$sum": {"$ifNull": ["$water", 0]}},
             "service_count": {"$sum": 1}
         }},
@@ -646,6 +656,8 @@ async def get_consumables_trends(airport_code: str, days: int = 30):
         "oil": sum(r["total_oil"] for r in results),
         "hydraulic": sum(r["total_hydraulic"] for r in results),
         "oxygen": sum(r["total_oxygen"] for r in results),
+        "apu_oil": sum(r["total_apu_oil"] for r in results),
+        "idg_oil": sum(r["total_idg_oil"] for r in results),
         "water": sum(r["total_water"] for r in results),
         "services": sum(r["service_count"] for r in results)
     }
@@ -818,13 +830,31 @@ async def get_user_alerts(employee_id: str, airport_code: str, include_read: boo
 async def mark_alert_read(alert_id: str, employee_id: str):
     """Mark an alert as read"""
     from bson import ObjectId
-    
+    from bson.errors import InvalidId
+
+    id_filters = [{"_id": alert_id}]
+    try:
+        id_filters.insert(0, {"_id": ObjectId(alert_id)})
+    except InvalidId:
+        pass
+
     result = await alerts_collection.update_one(
-        {"_id": ObjectId(alert_id)},
+        {
+            "$and": [
+                {"$or": id_filters},
+                {
+                    "$or": [
+                        {"target_user": employee_id},
+                        {"target_user": None},
+                    ]
+                },
+            ]
+        },
         {"$set": {"read": True, "read_at": datetime.utcnow(), "read_by": employee_id}}
     )
-    
-    return result.modified_count > 0
+
+    # Consider an already-read alert as successful so client actions remain idempotent.
+    return result.matched_count > 0
 
 
 async def mark_all_alerts_read(employee_id: str, airport_code: str):
@@ -867,15 +897,23 @@ async def generate_system_alerts(airport_code: str):
     inventory = await get_airport_inventory(airport_code)
     if inventory:
         thresholds = {
-            "fuel_liters": (10000, "Fuel", "critical"),
-            "engine_oil_liters": (50, "Engine Oil", "critical"),
-            "hydraulic_fluid_liters": (30, "Hydraulic Fluid", "warning"),
-            "oxygen_liters": (100, "Oxygen", "warning"),
-            "water_liters": (200, "Water", "info")
+            "fuel_kg": (10000, "Fuel", "KG", "critical"),
+            "engine_oil_qt": (50, "Engine Oil", "QT", "critical"),
+            "hydraulic_fluid_qt": (30, "Hydraulic Fluid", "QT", "warning"),
+            "oxygen_psi": (1000, "Oxygen", "PSI", "warning"),
+            "apu_oil_qt": (20, "APU Oil", "QT", "warning"),
+            "idg_oil_qt": (20, "IDG Oil", "QT", "warning")
         }
         
-        for field, (threshold, name, severity) in thresholds.items():
-            current = inventory.get(field, 0)
+        legacy_inventory_map = {
+            "fuel_kg": "fuel_liters",
+            "engine_oil_qt": "engine_oil_liters",
+            "hydraulic_fluid_qt": "hydraulic_fluid_liters",
+            "oxygen_psi": "oxygen_liters"
+        }
+
+        for field, (threshold, name, unit, severity) in thresholds.items():
+            current = inventory.get(field, inventory.get(legacy_inventory_map.get(field, ""), 0))
             if current < threshold:
                 # Check if similar alert exists in last 24 hours
                 existing = await alerts_collection.find_one({
@@ -890,7 +928,7 @@ async def generate_system_alerts(airport_code: str):
                         alert_type="inventory_low",
                         severity=severity,
                         title=f"Low {name} Stock",
-                        message=f"{name} level is critically low: {current:.0f}L remaining at {airport_code}",
+                        message=f"{name} level is critically low: {current:.0f} {unit} remaining at {airport_code}",
                         airport_code=airport_code
                     )
                     alerts_generated.append(alert_id)

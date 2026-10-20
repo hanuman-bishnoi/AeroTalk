@@ -197,7 +197,7 @@ class MaintenanceSignOffRequest(BaseModel):
     shift: Optional[str] = None  # day or night
 
 # 1. SETUP PATHS
-BASE_PATH = r"D:\py\AeroTalk_Backend"
+BASE_PATH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL_DIR = os.path.join(BASE_PATH, "models")
 
 # 2. AIRPORT DATABASE (Coordinates for Haversine)
@@ -244,7 +244,6 @@ try:
         "water": joblib.load(os.path.join(MODEL_DIR, "water_model.pkl")),
         "waste": joblib.load(os.path.join(MODEL_DIR, "waste_model.pkl"))
     }
-    encoder = joblib.load(os.path.join(MODEL_DIR, "aircraft_encoder.pkl"))
 except Exception as e:
     print(f"CRITICAL: Models failed to load. Check path: {MODEL_DIR}")
 
@@ -280,10 +279,10 @@ async def predict_consumables(aircraft: str, origin: str, destination: str, age:
 
     try:
         # Prepare Feature Vector for ML
-        ac_enc = encoder.transform([aircraft])[0]
+        route_code = f"{origin}-{destination}"
         input_data = pd.DataFrame([[
-            ac_enc, specs['sfc'], age, distance, duration, weather
-        ]], columns=['Aircraft_Enc', 'SFC_Base', 'Age_Yrs', 'Distance_NM', 'Duration_Hrs', 'Weather_Idx'])
+            aircraft, route_code, specs['sfc'], age, distance, duration, weather
+        ]], columns=['Aircraft', 'Route', 'SFC_Base', 'Age_Yrs', 'Distance_NM', 'Duration_Hrs', 'Weather_Idx'])
 
         # Inference: Predict quantities for next flight
         res = {name: model.predict(input_data)[0] for name, model in models.items()}
@@ -291,6 +290,10 @@ async def predict_consumables(aircraft: str, origin: str, destination: str, age:
         # SENSOR SIMULATION: Generating "Present" state after landing
         present_fuel = round(specs['sfc'] * random.uniform(1.2, 1.6), 0)
         present_oil = round(random.uniform(82.0, 89.0), 1)
+        present_hyd_psi = round(random.uniform(2400, 2900), 0)
+        present_oxy_psi = round(random.uniform(1200, 1800), 0)
+        present_apu_qt = round((specs['apu_oil_cap'] * random.uniform(0.78, 0.95)) * 1.05669, 2)
+        present_idg_qt = round((specs['idg_oil_cap'] * random.uniform(0.78, 0.95)) * 1.05669, 2)
         present_water = round(specs['water_cap'] * random.uniform(0.1, 0.25), 1)
         present_waste = round(specs['waste_cap'] * random.uniform(0.6, 0.85), 1)
 
@@ -304,30 +307,35 @@ async def predict_consumables(aircraft: str, origin: str, destination: str, age:
             "present_stats": {
                 "fuel": present_fuel,
                 "oil": present_oil,
+                "hydraulic_psi": present_hyd_psi,
+                "oxygen_psi": present_oxy_psi,
+                "apu_qt": present_apu_qt,
+                "idg_qt": present_idg_qt,
                 "water": present_water,
                 "waste": present_waste
             },
             "service_checklist": {
                 "fuel": {
-                    "quantity": round(res['fuel'], 0),
+                    "quantity_kg": round(res['fuel'], 0),
                     "remark": "OK"
                 },
                 "engine_oil": {
                     "level": f"{round(res['eng_oil'], 1)} %",
-                    "liters_needed": round(specs['eng_oil_cap'] * (0.95 - present_oil/100), 2),
+                    "qt_needed": round((specs['eng_oil_cap'] * (0.95 - present_oil/100)) * 1.05669, 2),
                     "remark": "TOP-UP" if present_oil < 90 else "STABLE"
                 },
                 "hydraulic": {
-                    "pressure": round(res['hyd'], 0),
-                    "remark": "STABLE" if res['hyd'] > 2500 else "CHECK PUMPS"
+                    "quantity_qt": round(max(0, (3000 - res['hyd']) / 100), 2),
+                    "remark": "TOP-UP" if res['hyd'] < 2600 else "STABLE"
                 },
                 "oxygen": {
-                    "quantity": round(res['oxygen'], 1),
-                    "remark": "REFILL" if res['oxygen'] < 40 else "GOOD"
+                    "pressure_psi": round(res['oxygen'], 0),
+                    "remark": "REFILL" if res['oxygen'] < 1200 else "GOOD"
                 },
                 "apu_idg_oil": {
-                    "apu_liters": round(res['apu_oil'], 2),
-                    "remark": "SERVICE" if res['apu_oil'] < (specs['apu_oil_cap']*0.85) else "OK"
+                    "apu_qt": round(res['apu_oil'] * 1.05669, 2),
+                    "idg_qt": round(res['idg_oil'] * 1.05669, 2),
+                    "remark": "SERVICE" if (res['apu_oil'] < (specs['apu_oil_cap'] * 0.85) or res['idg_oil'] < (specs['idg_oil_cap'] * 0.85)) else "OK"
                 },
                 "water_waste": {
                     "water_needed": round(specs['water_cap'] - present_water, 1),
@@ -419,11 +427,18 @@ async def sign_off_maintenance(request: MaintenanceSignOffRequest):
     # Deduct from inventory
     consumables = {}
     if "fuel" in request.service_details:
-        consumables["fuel"] = request.service_details["fuel"].get("quantity", 0)
+        consumables["fuel"] = request.service_details["fuel"].get("quantity_kg", request.service_details["fuel"].get("quantity", 0))
     if "engine_oil" in request.service_details:
-        consumables["engine_oil"] = request.service_details["engine_oil"].get("liters_needed", 0)
+        consumables["engine_oil"] = request.service_details["engine_oil"].get("qt_needed", request.service_details["engine_oil"].get("liters_needed", 0))
+    if "hydraulic" in request.service_details:
+        consumables["hydraulic"] = request.service_details["hydraulic"].get("quantity_qt", request.service_details["hydraulic"].get("quantity", 0))
     if "oxygen" in request.service_details:
-        consumables["oxygen"] = request.service_details["oxygen"].get("quantity", 0)
+        consumables["oxygen"] = request.service_details["oxygen"].get("pressure_psi", request.service_details["oxygen"].get("quantity", 0))
+    if "apu_idg_oil" in request.service_details:
+        apu_qt = request.service_details["apu_idg_oil"].get("apu_qt", request.service_details["apu_idg_oil"].get("apu_liters", 0))
+        idg_qt = request.service_details["apu_idg_oil"].get("idg_qt", 0)
+        consumables["apu_oil"] = apu_qt
+        consumables["idg_oil"] = idg_qt
     
     await deduct_inventory(request.airport_code, consumables)
     

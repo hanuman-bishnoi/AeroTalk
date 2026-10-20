@@ -1,46 +1,65 @@
-import pandas as pd
-import joblib
 import os
-from sklearn.metrics import r2_score, mean_absolute_error
+import pandas as pd
+from sklearn.metrics import mean_absolute_error, r2_score
+from sklearn.model_selection import train_test_split
+
+from model_pipeline import (
+    FEATURE_COLUMNS,
+    MODEL_DIR,
+    TARGET_SPECS,
+    format_metrics_markdown,
+    build_regressor,
+    format_metrics_table,
+    load_training_frame,
+)
 
 def evaluate_models():
-    data_path = r"D:\py\AeroTalk_Backend\data\sample\aerotalk_flight_data1.csv"
-    model_dir = r"D:\py\AeroTalk_Backend\models"
-    
-    # 1. Load and Clean Data (Standard AeroTalk Cleaning)
-    df = pd.read_csv(data_path, on_bad_lines='skip')
-    numeric_cols = ['Fuel_Burn_KG', 'Hyd_Press_PSI', 'Oil_Qty_Pct', 'Water_Liters', 'Waste_Liters']
-    for col in numeric_cols:
-        df[col] = pd.to_numeric(df[col], errors='coerce')
-    df = df.dropna(subset=numeric_cols)
+    metrics_path = os.path.join(MODEL_DIR, "model_metrics.csv")
+    if os.path.exists(metrics_path):
+        metrics_df = pd.read_csv(metrics_path)
+        print("Saved Holdout Metrics")
+        print(format_metrics_table(metrics_df))
+        print("\nMarkdown Table")
+        print(format_metrics_markdown(metrics_df))
+        return metrics_df
 
-    # 2. Map Constants & Encode
-    le = joblib.load(os.path.join(model_dir, "aircraft_encoder.pkl"))
-    df['Aircraft_Enc'] = le.transform(df['Aircraft'])
-    df['SFC_Base'] = df['Aircraft'].map({'A320-200': 2400, 'B737-800': 2460, 'ATR72-600': 762, 'Embraer 175': 1450})
+    df, _ = load_training_frame()
+    X = df[FEATURE_COLUMNS]
+    train_idx, test_idx = train_test_split(
+        df.index,
+        test_size=0.2,
+        random_state=42,
+        stratify=df["Aircraft"],
+    )
 
-    # 3. Define Features and Targets
-    X = df[['Aircraft_Enc', 'SFC_Base', 'Age_Yrs', 'Distance_NM', 'Duration_Hrs', 'Weather_Idx']]
-    targets = {
-        "Fuel Burn": ("fuel_model.pkl", "Fuel_Burn_KG", "KG"),
-        "Hydraulics": ("hyd_model.pkl", "Hyd_Press_PSI", "PSI"),
-        "Water": ("water_model.pkl", "Water_Liters", "L"),
-        "Waste": ("waste_model.pkl", "Waste_Liters", "L")
-    }
+    metrics_rows = []
+    for name, spec in TARGET_SPECS.items():
+        model = build_regressor(name)
+        target = df[spec["target_column"]]
+        model.fit(X.loc[train_idx], target.loc[train_idx])
+        pred = model.predict(X.loc[test_idx])
+        metrics_rows.append(
+            {
+                "name": name,
+                "label": spec["label"],
+                "unit": spec["unit"],
+                "r2_score": r2_score(target.loc[test_idx], pred),
+                "mae": mean_absolute_error(target.loc[test_idx], pred),
+                "train_rows": len(train_idx),
+                "test_rows": len(test_idx),
+                "target_column": spec["target_column"],
+            }
+        )
 
-    print(f"\n{'Subsystem':<15} | {'R2 Score':<10} | {'Avg Error (MAE)':<15}")
-    print("-" * 45)
+    metrics_df = pd.DataFrame(metrics_rows).sort_values("label").reset_index(drop=True)
+    metrics_df.to_csv(metrics_path, index=False)
+    metrics_df.to_json(os.path.join(MODEL_DIR, "model_metrics.json"), orient="records", indent=2)
 
-    # 4. Evaluation Loop
-    for label, (file, col, unit) in targets.items():
-        model = joblib.load(os.path.join(model_dir, file))
-        y_true = df[col]
-        y_pred = model.predict(X)
-        
-        r2 = r2_score(y_true, y_pred)
-        mae = mean_absolute_error(y_true, y_pred)
-        
-        print(f"{label:<15} | {r2: <10.4f} | {mae: <10.2f} {unit}")
+    print("Computed Holdout Metrics")
+    print(format_metrics_table(metrics_df))
+    print("\nMarkdown Table")
+    print(format_metrics_markdown(metrics_df))
+    return metrics_df
 
 if __name__ == "__main__":
     evaluate_models()
